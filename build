@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+name=${1:-core}
+mkdir -p target
+inc=$(pkg-config --variable=includedir libevent)
+lib=$(pkg-config --variable=libdir libevent)
+# RUNTIME_LIBS: colon-separated directories to link against and search first at run time.
+args=(-I src -I "$inc" ${JANK_EXTRA_FLAGS:-})
+IFS=: read -ra runtime <<<"${RUNTIME_LIBS:-}"
+for dir in ${runtime[@]+"${runtime[@]}"}; do args+=(-L "$dir"); done
+args+=(-L "$lib" -levent --module-path src:examples:test)
+if [[ $name == repl ]]; then
+  # Compile each definition before concurrent requests can invoke it.
+  exec "${JANK:-jank}" --eager "${args[@]}" repl
+fi
+if [[ $name == test ]]; then
+  # JIT, not AOT: deftest metadata isn't evaluated in AOT binaries (docs/upstream-issues).
+  exec "${JANK:-jank}" "${args[@]}" run-main "cljn-datastar.${2:-unit}"
+fi
+case $name in core) module=hello.core ;; *) module=cljn-datastar.$name ;; esac
+# jank's module cache can miss header and some source edits; reset it on any change.
+if [[ ! -e target/sources.stamp ]] ||
+   [[ -n $(find build src examples test -newer target/sources.stamp \( -name build -o -name '*.hpp' -o -name '*.jank' \) -print -quit) ]]; then
+  rm -rf target/native-cache
+  touch target/sources.stamp
+fi
+"${JANK:-jank}" -O"${OPT:-0}" "${args[@]}" --build-dir target/native-cache compile "$module" --name "$name"
