@@ -64,3 +64,8 @@ nix shell nixpkgs#go -c go install github.com/starfederation/datastar/sdk/tests/
 Extracted from [cljn-datastar-demo](https://github.com/jasalt/cljn-datastar-demo),
 a complete example app. Its [notes](https://github.com/jasalt/cljn-datastar-demo/blob/master/docs/libevent.md)
 explain the choice of libevent.
+
+## License
+
+[MIT](LICENSE), the same as [datastar-clojure](https://github.com/starfederation/datastar-clojure),
+which `cljn-datastar.core` is ported from. Its copyright notice is included.
