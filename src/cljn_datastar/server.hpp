@@ -1,4 +1,5 @@
 #pragma once
+#include "feed.hpp"
 #include <event2/event.h>
 #include <event2/http.h>
 #include <event2/http_struct.h>
@@ -30,6 +31,7 @@ using Root = std::shared_ptr<object_ref>;
 constexpr size_t max_body = 1 << 20;        // request body bytes
 constexpr size_t max_headers = 64 << 10;    // request header bytes
 constexpr size_t max_pending = 1 << 20;     // queued + transport-buffered bytes per stream
+constexpr int frame_sndbuf = 256 << 10;     // kernel send buffer of a frame viewer
 constexpr size_t max_queued = 1024;         // worker jobs and unadmitted requests before 503
 constexpr auto turn = std::chrono::milliseconds(10);  // loop turn while shutting down
 constexpr auto check = std::chrono::milliseconds(50); // how often the loop asks (running)
@@ -153,7 +155,13 @@ inline object_ref form(std::string const &text) {
   return pairs(fields);
 }
 
-struct reply { int code = 200; Fields headers; std::string body; Root producer; };
+struct reply {
+  int code = 200;
+  Fields headers;
+  std::string body;
+  Root producer;
+  std::shared_ptr<feed> frames; // instead of a producer: send this feed's frames
+};
 inline void status(reply *r, int n) { r->code = n; }
 inline void header(reply *r, std::string k, std::string v) { r->headers.emplace_back(k,v); }
 inline void body(reply *r, std::string text) { r->body = std::move(text); }
@@ -218,6 +226,7 @@ struct exchange : std::enable_shared_from_this<exchange> {
   std::shared_ptr<wakeup> wake;
   std::atomic<bool> queued{false};
   event *alarm = nullptr; // loop-owned timer for `after`
+  uint64_t shown = 0;     // loop-owned: last frame sent, for feeds
 
   explicit exchange(evhttp_request *r) : req(r) {
     switch (r->type) {
@@ -270,12 +279,13 @@ struct exchange : std::enable_shared_from_this<exchange> {
       if (!producer.is_nil() && method != "HEAD") result.producer = root(producer);
     } catch (...) {
       log("handler");
-      result = {500, {{"Content-Type","text/plain"}}, "Internal server error", {}};
+      result = {500, {{"Content-Type","text/plain"}}, "Internal server error", {}, {}};
     }
     // Do not retain request payloads for the lifetime of idle streams.
     std::string{}.swap(input);
     std::string{}.swap(query);
     Fields{}.swap(headers);
+    if (method == "HEAD") result.frames = nullptr;
     ready = true;
     notify();
   }
@@ -344,6 +354,8 @@ inline bool close(int64_t id) {
   s->notify();
   return was_open;
 }
+
+inline bool frames(reply *r, int64_t id) { return bool(r->frames = find_feed(id)); }
 
 // A write to a reset peer raises SIGPIPE, which libevent doesn't suppress. Block
 // it on the loop thread only, the sole writer, so a host REPL keeps its handlers.
@@ -424,6 +436,29 @@ struct server {
   }
   // Refresh the byte budget whenever libevent has flushed a stream's output.
   static void flushed(evhttp_connection *, void *arg) { static_cast<exchange *>(arg)->notify(); }
+  // Hand a viewer the newest frame, unless it has it or is still being sent one.
+  static void next_frame(State const &s, evhttp_request *r) {
+    auto out = bufferevent_get_output(evhttp_connection_get_bufferevent(r->evcon));
+    std::shared_ptr<std::string const> part;
+    {
+      auto &f = *s->result.frames;
+      std::lock_guard lock(f.m);
+      if (f.closed) s->closed = true;
+      if (s->closed || !f.latest || f.seq == s->shown || evbuffer_get_length(out)) return;
+      part = f.latest;
+      s->shown = f.seq;
+    }
+    if (!s->pending.empty()) {
+      evbuffer_add(r->output_buffer,s->pending.data(),s->pending.size());
+      s->pending.clear();
+    }
+    // All viewers share the frame's bytes; the buffer owns a reference.
+    auto held = new std::shared_ptr<std::string const>(part);
+    if (evbuffer_add_reference(r->output_buffer,part->data(),part->size(),
+          [](void const *, size_t, void *p) { delete static_cast<std::shared_ptr<std::string const> *>(p); },held))
+      delete held;
+    evhttp_send_reply_chunk_with_cb(r,r->output_buffer,flushed,s.get());
+  }
   bool advance(State const &s, event_base *base, bool stop) {
     auto r = s->req;
     if (!s->id) {
@@ -435,10 +470,10 @@ struct server {
         return true;
       }
       auto &res = s->result;
-      if (res.producer && (stop || active >= limit))
-        res = {503, {{"Retry-After","1"}}, stop ? "Server stopping" : "Too many open streams", {}};
+      if ((res.producer || res.frames) && (stop || active >= limit))
+        res = {503, {{"Retry-After","1"}}, stop ? "Server stopping" : "Too many open streams", {}, {}};
       for (auto &[k,v] : res.headers) evhttp_add_header(r->output_headers,k.c_str(),v.c_str());
-      if (!res.producer) {
+      if (!res.producer && !res.frames) {
         evhttp_connection_set_closecb(r->evcon,nullptr,nullptr);
         if (s->method != "HEAD") evbuffer_add(r->output_buffer,res.body.data(),res.body.size());
         evhttp_send_reply(r,res.code,nullptr,nullptr);
@@ -454,6 +489,15 @@ struct server {
       s->buffered = evbuffer_get_length(bufferevent_get_output(evhttp_connection_get_bufferevent(r->evcon)));
       { std::lock_guard lock(registry); streams[s->id = ++next_id] = s; }
       ++active;
+      if (res.frames) {
+        // Whatever the kernel buffers is already stale when a stalled viewer resumes.
+        int size = frame_sndbuf;
+        setsockopt(bufferevent_getfd(evhttp_connection_get_bufferevent(r->evcon)),SOL_SOCKET,SO_SNDBUF,&size,sizeof size);
+        s->pending = frame_boundary;
+        res.frames->join(s.get(),[w=std::weak_ptr(s)]{ if (auto s = w.lock()) s->notify(); });
+        s->notify();
+        return false;
+      }
       s->busy = true;
       tasks->submit([s]{ s->run(true); });
       return false;
@@ -466,6 +510,7 @@ struct server {
       evhttp_connection_free(r->evcon);
       s->closed = true;
     } else if (r) {
+      if (s->result.frames) next_frame(s,r);
       if (!s->pending.empty()) {
         evbuffer_add(r->output_buffer,s->pending.data(),s->pending.size());
         evhttp_send_reply_chunk_with_cb(r,r->output_buffer,flushed,s.get());
@@ -501,7 +546,8 @@ struct server {
     lock.unlock();
     { std::lock_guard guard(registry); streams.erase(s->id); }
     --active;
-    if (!deferred) tasks->submit([s]{ s->run(false); });
+    if (s->result.frames) s->result.frames->leave(s.get());
+    else if (!deferred) tasks->submit([s]{ s->run(false); });
     return true;
   }
   void finish(State const &s) {

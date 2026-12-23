@@ -36,6 +36,40 @@
   [{:keys [on-open on-close on-exception]}]
   {::stream {:on-open on-open :on-close on-close :on-exception on-exception}})
 
+(defn feed
+  "A video feed: keeps only the newest frame. Show it with `frames`, fill it
+   with `publish!`, end it with `close-feed!`."
+  []
+  (cpp/cljn_datastar.open_feed))
+
+(defn publish!
+  "Make `bytes` (a string, may be binary) the newest frame of `feed`; returns
+   false once closed. Never blocks or queues: a viewer still receiving an
+   older frame skips to the newest one next. Native code with a std::string
+   can skip the jank string: include cljn_datastar/feed.hpp and call
+   `(cpp/cljn_datastar.publish feed content-type bytes)`."
+  ([feed bytes] (publish! feed "image/jpeg" bytes))
+  ([feed content-type bytes] (cpp/cljn_datastar.publish feed (str content-type) (str bytes))))
+
+(defn viewers
+  "How many clients are watching `feed`, e.g. to skip encoding for nobody."
+  [feed]
+  (cpp/cljn_datastar.viewers feed))
+
+(defn close-feed!
+  "End the feed and its viewers' responses. True if it was open."
+  [feed]
+  (cpp/cljn_datastar.close_feed feed))
+
+(defn frames
+  "Response showing `feed` in an `<img>` (multipart/x-mixed-replace; MJPEG when
+   the frames are JPEGs). New viewers get the newest frame at once. Counts
+   against :max-streams."
+  [feed]
+  {:status 200
+   :headers {"Content-Type" "multipart/x-mixed-replace; boundary=frame" "Cache-Control" "no-store"}
+   :body {::frames feed}})
+
 (defn- summarize
   "Rethrows `e` as a one-line string."
   [e]
@@ -88,6 +122,9 @@
     (doseq [[k v] headers
             v (if (sequential? v) v [v])]
       (cpp/cljn_datastar.header reply k (str v)))
+    (when-let [feed (and (map? body) (::frames body))]
+      (when-not (cpp/cljn_datastar.frames reply feed)
+        (throw (ex-info "Unknown or closed feed" {:feed feed}))))
     (if-let [{:keys [on-open on-close on-exception]} (and (map? body) (::stream body))]
       (let [sse (atom nil)]
         ;; Called natively: (f id true) to open, (f id false) after closing.
@@ -99,7 +136,9 @@
               (when on-close
                 (try (on-close sse)
                      (catch cpp/jank.runtime.object_ref e (summarize e))))))))
-      (do (cpp/cljn_datastar.body reply (body-string body)) nil))))
+      (do (when-not (and (map? body) (::frames body))
+            (cpp/cljn_datastar.body reply (body-string body)))
+          nil))))
 
 (defn params
   "Ring-style params: a single value is a string; repeats become a vector."

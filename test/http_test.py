@@ -3,7 +3,7 @@ import re
 import socket
 import struct
 from contextlib import ExitStack, contextmanager
-from http.client import HTTPConnection
+from http.client import HTTPConnection, HTTPResponse
 from subprocess import PIPE, Popen
 from tempfile import TemporaryFile
 from time import monotonic, sleep
@@ -235,6 +235,110 @@ with Popen(['target/probe'], stdout=PIPE, stderr=PIPE) as proc:
     out = proc.communicate(timeout=12)[0]
     assert proc.returncode == 0 and out == b'on-open done\non-close\n', out
     conn.close()
+
+
+def parts(res):
+    """Yield (content type, body) of a multipart/x-mixed-replace response."""
+    assert res.getheader('Content-Type') == 'multipart/x-mixed-replace; boundary=frame'
+    assert res.readline() == b'--frame\r\n'
+    while True:
+        kind = res.readline()
+        if not kind:
+            return
+        length = int(res.readline().split(b':')[1])
+        assert res.readline() == b'\r\n'
+        body = res.read(length)
+        # The boundary comes with the frame, not with the next one.
+        assert res.readline() == b'\r\n' and res.readline() == b'--frame\r\n'
+        yield kind.split(b': ')[1].strip().decode(), body
+
+
+def number(frame):
+    kind, body = frame
+    n = int(body[2:10])
+    assert kind == 'image/jpeg' and len(body) == 100000
+    assert body[:2] == b'\xff\xd8' and body[-2:] == b'\xff\xd9' and set(body[10:-2]) == {n % 7}
+    return n
+
+
+def viewers(port, n):
+    for _ in range(60):
+        with request(port, '/viewers') as res:
+            if res.read() == b'%d' % n:
+                return
+        sleep(.05)
+    raise AssertionError(f'expected {n} viewers')
+
+
+def peak(port):
+    """The probe's peak memory so far, in KiB."""
+    with request(port, '/peak') as res:
+        return int(res.read())
+
+
+# Video feeds: each viewer gets the newest frame, never a backlog.
+with Popen(['target/probe']) as proc:
+    try:
+        port = 18081
+        for _ in range(100):
+            try:
+                viewers(port, 0)
+                break
+            except ConnectionRefusedError:
+                sleep(.05)
+        # A frame published before the viewer came, and nothing after it.
+        with request(port, '/still') as res:
+            assert next(parts(res)) == ('text/plain', b'only')
+        with request(port, '/video', method='HEAD') as res:
+            assert res.read() == b''
+        # Closing a feed ends its responses; it can't be opened again.
+        with request(port, '/brief') as res:
+            frames = parts(res)
+            assert next(frames) == ('text/plain', b'bye')
+            with request(port, '/close-brief') as closed:
+                assert closed.read() == b'true false'
+            assert list(frames) == []
+        with request(port, '/brief', 500):
+            pass
+        # One viewer stops reading; the other must not notice.
+        stalled = socket.socket()
+        stalled.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+        stalled.connect(('127.0.0.1', port))
+        stalled.sendall(b'GET /video HTTP/1.1\r\nHost: x\r\n\r\n')
+        with stalled, request(port, '/video') as res:
+            viewers(port, 2)
+            frames = parts(res)
+            numbers, before, start = [number(next(frames))], peak(port), monotonic()
+            while monotonic() - start < 4:
+                numbers.append(number(next(frames)))
+            assert all(a < b for a, b in zip(numbers, numbers[1:])), numbers
+            published = numbers[-1] - numbers[0]
+            assert published > 150 and len(numbers) > .8 * published, (len(numbers), published)
+            # Queuing would have taken 100 KB per published frame, over 15 MB.
+            grown = peak(port) - before
+            # Resume: a few frames from the socket buffers, then current ones.
+            stalled.settimeout(4)
+            old = HTTPResponse(stalled)
+            old.begin()
+            late = parts(old)
+            seen = [number(next(late)) for _ in range(30)]
+            jump = max(range(1, 30), key=lambda i: seen[i] - seen[i - 1])
+            assert seen[jump] >= numbers[-1] and jump <= 12, (seen, numbers[-1])
+            print(f'video: {len(numbers)} of {published + 1} frames to a reader, peak memory {grown:+} KiB, '
+                  f'stalled viewer resumed after {jump} old frames')
+            assert grown < 8000, grown
+            old.close()  # it holds the socket open too
+        viewers(port, 0)
+        # SIGTERM ends open videos, also for a viewer that isn't reading.
+        with socket.create_connection(('127.0.0.1', port)) as raw, request(port, '/video') as res:
+            raw.sendall(b'GET /video HTTP/1.1\r\nHost: x\r\n\r\n')
+            viewers(port, 2)
+            start = monotonic()
+            proc.terminate()
+            assert proc.wait(timeout=8) == 0 and monotonic() - start < 2, monotonic() - start
+    finally:
+        if proc.poll() is None:
+            proc.kill()
 
 
 def endpoint(signals):

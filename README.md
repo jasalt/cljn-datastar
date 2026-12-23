@@ -42,6 +42,26 @@ nix develop
 - `server.hpp` keeps sockets on one libevent loop. `:threads` (default 4) controls the registered application workers, not the connection count. `:max-streams` (default 2048) limits open streams; excess streams get 503 and `Retry-After: 1`. Requests are limited to 1 MiB bodies and 64 KiB headers. New work can also get 503 under queue pressure.
 - `on-open` may return without closing. Call `(sse bytes)` from any thread to enqueue, `(sse)` to finish, or `http/after!` to schedule one pending continuation per stream. Sends, closes and `after!` deadlines wake the loop through a pipe and a libevent timer; libevent's close callback reports clients that leave, including idle streams. `on-close` runs on a worker after the active callback returns. Stop producing on a false send: the stream is closed or the pending plus transport-buffered data exceeded 1 MiB. A successful send means queued, not delivered.
 
+## Video
+
+A feed shows a video in a plain `<img>`, as MJPEG. It keeps only the newest
+frame: a slow viewer skips frames instead of falling behind, and doesn't
+affect the others.
+
+```clojure
+(def camera (http/feed))
+(defn handler [_] (http/frames camera))   ; [:img {:src "/camera"}]
+(http/publish! camera jpeg-bytes)         ; from any thread; never blocks
+(http/viewers camera)                     ; 0: no need to encode
+(http/close-feed! camera)
+```
+
+From C++, include `cljn_datastar/feed.hpp` and call
+`cljn_datastar::publish(feed, "image/jpeg", bytes)`. Each viewer uses one
+connection and counts against `:max-streams`; browsers allow about six
+connections per host over HTTP/1.1. A viewer that stalled first gets the few
+frames already in the socket buffers, then the current one.
+
 ## Use it in a project
 
 Put `src/` on the module path and the include path, and link libevent

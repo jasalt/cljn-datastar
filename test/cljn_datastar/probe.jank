@@ -1,9 +1,45 @@
 (ns cljn-datastar.probe
   (:require [cljn-datastar.core :as d*]
-            [cljn-datastar.http :as http]))
+            [cljn-datastar.http :as http])
+  (:include "cljn_datastar/feed.hpp"))
 
 (def closed (atom 0))
 (def fired (atom 0))
+
+;; Frame n: JPEG markers around its number and binary filler with NULs, 100 KB.
+(cpp/raw "#include <sys/resource.h>
+namespace cljn_datastar::probe {
+  // Peak memory in KiB; macOS reports bytes.
+  inline int64_t peak() {
+    rusage u{};
+    getrusage(RUSAGE_SELF, &u);
+#ifdef __APPLE__
+    return u.ru_maxrss / 1024;
+#else
+    return u.ru_maxrss;
+#endif
+  }
+  inline std::string frame(int n) {
+    std::string s(100000, char(n % 7));
+    auto text = std::to_string(n);
+    s.replace(0, 2, \"\\xff\\xd8\");
+    s.replace(2, 8, std::string(8 - text.size(), '0') + text);
+    s.replace(s.size() - 2, 2, \"\\xff\\xd9\");
+    return s;
+  }
+}")
+
+(def video (http/feed))
+(def still (http/feed))
+(def brief (http/feed))
+
+(defn play!
+  "About 100 frames a second until the feed closes."
+  [feed]
+  (loop [n 1]
+    (when (cpp/cljn_datastar.publish feed "image/jpeg" (cpp/cljn_datastar.probe.frame n))
+      (cpp/jank.runtime.sleep 10)
+      (recur (inc n)))))
 
 (defn handle [req]
   (case (:uri req)
@@ -59,6 +95,12 @@
                                             (cpp/jank.runtime.sleep 5500)
                                             (println "on-open done"))
                                  :on-close (fn [_] (println "on-close"))})}
+    "/video" (http/frames video)
+    "/still" (http/frames still)
+    "/brief" (http/frames brief)
+    "/close-brief" {:body (str (http/close-feed! brief) " " (http/close-feed! brief))}
+    "/peak" {:body (str (cpp/cljn_datastar.probe.peak))}
+    "/viewers" {:body (str (http/viewers video))}
     "/ring" {:headers {"Set-Cookie" ["a=1" "b=2"] "Content-Type" "text/plain"}
              :body (list "seq " "body")}
     ;; SDK-style options; on-exception reports failures from on-open and after!.
@@ -87,4 +129,8 @@
                                                     (throw (ex-info "stream boom" {})))})}
     {:status 200 :headers {"Content-Type" "text/plain"} :body (pr-str req)}))
 
-(defn -main [& args] (http/run-server handle {:port 18081 :join? true :threads 2 :max-streams 3}))
+(defn -main [& args]
+  (future (play! video))
+  (http/publish! still "text/plain" "only")
+  (http/publish! brief "text/plain" "bye")
+  (http/run-server handle {:port 18081 :join? true :threads 2 :max-streams 3}))
