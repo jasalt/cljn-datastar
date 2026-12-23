@@ -171,6 +171,12 @@ with server('probe', 18081, probe_log) as port:
             sleep(.05)
             raw.shutdown(socket.SHUT_WR)
             raw.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
+    # The same for clients that leave in the middle of a busy stream.
+    for _ in range(10):
+        with socket.create_connection(('127.0.0.1', port)) as raw:
+            raw.sendall(b'GET /slow HTTP/1.1\r\nHost: x\r\n\r\n')
+            assert raw.recv(1000)
+            sleep(.05)
     with request(port, '/sleepy') as res:
         assert res.read() == b'finished'
 probe_log.seek(0)

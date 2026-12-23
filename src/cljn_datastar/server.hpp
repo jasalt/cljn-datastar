@@ -347,6 +347,7 @@ inline bool close(int64_t id) {
 
 // A write to a reset peer raises SIGPIPE, which libevent doesn't suppress. Block
 // it on the loop thread only, the sole writer, so a host REPL keeps its handlers.
+// Enough on Linux; `bind` handles macOS.
 struct sigpipe_block {
   sigset_t pipe, previous;
   sigpipe_block() {
@@ -365,7 +366,15 @@ struct sigpipe_block {
 };
 
 inline int bind(evhttp *http, std::string host, int port) {
-  return evhttp_bind_socket(http,host.c_str(),port);
+  auto bound = evhttp_bind_socket_with_handle(http,host.c_str(),port);
+  if (!bound) return -1;
+#ifdef SO_NOSIGPIPE
+  // macOS sends SIGPIPE to the process, so another thread takes it and
+  // sigpipe_block doesn't help. Accepted sockets inherit this option.
+  int on = 1;
+  if (setsockopt(evhttp_bound_socket_get_fd(bound),SOL_SOCKET,SO_NOSIGPIPE,&on,sizeof on)) return -1;
+#endif
+  return 0;
 }
 
 struct server {
